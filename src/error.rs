@@ -6,8 +6,8 @@ pub enum OntologyRegistryError {
     ProvidingMetadata { reason: String },
     #[error("Unable to provide Metadata: {reason}")]
     ProvidingOntology { reason: String },
-    #[error("Unable to create registry")]
-    NoRegistry,
+    #[error("Unable to create registry: {reason}")]
+    NoRegistry { reason: String },
     #[error("Unable to register ontology: {reason}")]
     UnableToRegister { reason: String },
     #[error("Unable to unregister ontology: {reason}")]
