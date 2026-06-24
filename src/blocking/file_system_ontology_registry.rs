@@ -49,7 +49,9 @@ impl<MDP, OP> FileSystemOntologyRegistry<MDP, OP> {
         let pid = process::id();
         let dir_name = format!("tmp_{}_{}", timestamp, pid);
         let tmp_dir = self.registry_path.join(dir_name);
-        fs::create_dir_all(&tmp_dir).map_err(|_| OntologyRegistryError::NoRegistry)?;
+        fs::create_dir_all(&tmp_dir).map_err(|err| OntologyRegistryError::NoRegistry {
+            reason: err.to_string(),
+        })?;
 
         Ok(tmp_dir)
     }
@@ -108,8 +110,11 @@ impl<MDP: OntologyMetadataProviding, OP: OntologyProviding> OntologyRegistration
     /// * File I/O operations (creation, writing, renaming) fail.
     fn register(&self, registry_key: RegistryKey) -> Result<File, OntologyRegistryError> {
         if !self.registry_path.exists() {
-            fs::create_dir_all(&self.registry_path)
-                .map_err(|_| OntologyRegistryError::NoRegistry)?;
+            fs::create_dir_all(&self.registry_path).map_err(|err| {
+                OntologyRegistryError::NoRegistry {
+                    reason: err.to_string(),
+                }
+            })?;
         }
 
         let mut out_path = self.registry_path.clone();
