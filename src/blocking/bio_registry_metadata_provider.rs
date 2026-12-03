@@ -58,6 +58,12 @@ impl OntologyMetadataProviding for BioRegistryMetadataProvider {
                 reason: err.to_string(),
             })?;
 
+        if !response.status().is_success() {
+            return Err(OntologyRegistryError::ProvidingMetadata {
+                reason: format!("HTTP {} from {url} for {ontology_id}", response.status()),
+            });
+        }
+
         let bio_registry_metadata: BioRegistryResource =
             response
                 .json()
@@ -204,7 +210,7 @@ mod tests {
         assert!(result.is_err());
         match result.unwrap_err() {
             OntologyRegistryError::ProvidingMetadata { reason } => {
-                assert!(reason.contains("Cant convert to json"));
+                assert!(reason.contains("500"), "{reason}");
             }
             _ => panic!("Wrong error type"),
         }

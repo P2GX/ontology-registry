@@ -1,13 +1,21 @@
 use crate::RegistryKey;
-use crate::enums::Version;
+use crate::enums::{FileType, Version};
 use crate::error::OntologyRegistryError;
 use crate::traits::{OntologyMetadataProviding, OntologyProviding, OntologyRegistration};
+use crate::version_detection::{VERSION_HEADER_BYTES, detect_version, sanitize_version};
 use std::fs::File;
-use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, process};
+
+/// Version label used for a `Latest` download whose version could be determined neither from
+/// the metadata provider nor from the file itself.
+pub const UNVERSIONED_LABEL: &str = "unversioned";
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 /// A registry implementation that manages ontologies as files on the local filesystem.
@@ -19,10 +27,12 @@ use std::{fs, process};
 ///
 /// * **Thread Safety:** Registration is guarded by a mutex to prevent race conditions when
 ///   multiple threads attempt to download/write the same ontology simultaneously.
-/// * **Atomic Writes:** Files are written to a temporary location first and then renamed.
+/// * **Atomic Writes:** Files are streamed to a temporary location first and then renamed.
 ///   This ensures that the registry never contains partially written or corrupted ontology files.
-/// * **Version Resolution:** Supports resolving `Version::Latest` dynamically via the
-///   `OntologyMetadataProvider`.
+/// * **Version Resolution:** `Version::Latest` is resolved with the `OntologyMetadataProvider`
+///   when it knows the version, and otherwise from the version recorded inside the downloaded
+///   file (`data-version`, `owl:versionIRI`, ...), so ontologies the metadata provider has no
+///   version for can still be registered.
 ///
 /// # Type Parameters
 ///
@@ -47,7 +57,8 @@ impl<MDP, OP> FileSystemOntologyRegistry<MDP, OP> {
             .unwrap_or(0);
 
         let pid = process::id();
-        let dir_name = format!("tmp_{}_{}", timestamp, pid);
+        let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir_name = format!("tmp_{}_{}_{}", timestamp, pid, counter);
         let tmp_dir = self.registry_path.join(dir_name);
         fs::create_dir_all(&tmp_dir).map_err(|err| OntologyRegistryError::NoRegistry {
             reason: err.to_string(),
@@ -55,6 +66,80 @@ impl<MDP, OP> FileSystemOntologyRegistry<MDP, OP> {
 
         Ok(tmp_dir)
     }
+
+    fn path_for(&self, ontology_id: &str, version: &str, file_type: FileType) -> PathBuf {
+        let key = RegistryKey::new(
+            ontology_id,
+            Version::Declared(version.to_string()),
+            file_type,
+        );
+        self.registry_path.join(key.as_file_name())
+    }
+
+    /// Hidden file recording that the release the metadata provider calls `version` was
+    /// stored under a different label (the version found inside the file).
+    fn alias_path(&self, ontology_id: &str, version: &str, file_type: FileType) -> PathBuf {
+        let key = RegistryKey::new(
+            ontology_id,
+            Version::Declared(version.to_string()),
+            file_type,
+        );
+        self.registry_path
+            .join(format!(".{}.alias", key.as_file_name()))
+    }
+
+    /// The cached file for `version`, directly or through an alias.
+    fn cached_file_for(
+        &self,
+        ontology_id: &str,
+        version: &str,
+        file_type: FileType,
+    ) -> Option<PathBuf> {
+        let direct = self.path_for(ontology_id, version, file_type);
+        if direct.exists() {
+            return Some(direct);
+        }
+        let label = fs::read_to_string(self.alias_path(ontology_id, version, file_type)).ok()?;
+        Some(self.path_for(ontology_id, label.trim(), file_type)).filter(|p| p.exists())
+    }
+
+    /// The most recently written cached file for this ontology and file type, if any.
+    fn newest_cached(&self, ontology_id: &str, file_type: FileType) -> Option<PathBuf> {
+        fs::read_dir(&self.registry_path)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let name = path.file_name()?.to_str()?;
+                if name.starts_with('.') || !path.is_file() {
+                    return None;
+                }
+                let key = RegistryKey::from_file_name(name).ok()?;
+                if key.ontology_id() != ontology_id || key.file_type() != file_type {
+                    return None;
+                }
+                let modified = entry.metadata().ok()?.modified().ok()?;
+                Some((modified, path))
+            })
+            .max_by_key(|(modified, _)| *modified)
+            .map(|(_, path)| path)
+    }
+}
+
+fn open_registered(path: &Path) -> Result<File, OntologyRegistryError> {
+    File::open(path).map_err(|e| OntologyRegistryError::UnableToRegister {
+        reason: format!("Unable to open file '{}': {}", path.display(), e),
+    })
+}
+
+fn read_header(path: &Path) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(VERSION_HEADER_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(buf)
 }
 
 impl<MDP: OntologyMetadataProviding, OP: OntologyProviding> FileSystemOntologyRegistry<MDP, OP> {
@@ -73,18 +158,156 @@ impl<MDP: OntologyMetadataProviding, OP: OntologyProviding> FileSystemOntologyRe
             write_lock: Mutex::new(()),
         }
     }
-    fn resolve_version(
+
+    /// The latest version according to the metadata provider, normalised to a file-name-safe
+    /// label. `None` if the provider fails or reports no usable version.
+    fn latest_version_hint(&self, ontology_id: &str) -> Option<String> {
+        self.metadata_provider
+            .provide_metadata(ontology_id)
+            .ok()
+            .and_then(|metadata| sanitize_version(&metadata.version))
+    }
+
+    /// Path of an already registered file for `registry_key`, if there is one.
+    ///
+    /// For `Version::Latest` this is the file for the version the metadata provider reports;
+    /// if the provider cannot be reached or reports no version, or that file is not cached
+    /// (e.g. because it was registered under the version found inside the file), the most
+    /// recently registered file of this ontology and file type is used.
+    fn resolve_existing(&self, registry_key: &RegistryKey) -> Option<PathBuf> {
+        let (id, file_type) = (registry_key.ontology_id(), registry_key.file_type());
+        match registry_key.version() {
+            Version::Declared(v) => Some(self.path_for(id, v, file_type)).filter(|p| p.exists()),
+            Version::Latest => self
+                .latest_version_hint(id)
+                .and_then(|v| self.cached_file_for(id, &v, file_type))
+                .or_else(|| self.newest_cached(id, file_type)),
+        }
+    }
+
+    /// Streams one download attempt into `temp_path`.
+    fn download_to(
         &self,
         ontology_id: &str,
+        file_name: &str,
         version: &Version,
-    ) -> Result<String, OntologyRegistryError> {
-        match version {
-            Version::Latest => {
-                let meta_data = self.metadata_provider.provide_metadata(ontology_id)?;
-                Ok(meta_data.version)
+        temp_path: &Path,
+    ) -> Result<(), OntologyRegistryError> {
+        let mut reader =
+            self.ontology_provider
+                .provide_ontology(ontology_id, file_name, version)?;
+        let mut temp_file =
+            File::create(temp_path).map_err(|err| OntologyRegistryError::UnableToRegister {
+                reason: format!(
+                    "Unable to create temporary file '{}': {}",
+                    temp_path.display(),
+                    err
+                ),
+            })?;
+        io::copy(&mut reader, &mut temp_file).map_err(|err| {
+            OntologyRegistryError::UnableToRegister {
+                reason: format!("Download of '{file_name}' ({version}) was interrupted: {err}"),
             }
-            Version::Declared(v) => Ok(v.to_string()),
+        })?;
+        temp_file
+            .sync_all()
+            .map_err(|err| OntologyRegistryError::UnableToRegister {
+                reason: err.to_string(),
+            })
+    }
+
+    fn register_inner(
+        &self,
+        registry_key: &RegistryKey,
+        temp_path: &Path,
+    ) -> Result<File, OntologyRegistryError> {
+        let ontology_id = registry_key.ontology_id();
+        let file_type = registry_key.file_type();
+        let file_name = format!("{}{}", ontology_id, file_type.as_file_ending());
+
+        let hint = match registry_key.version() {
+            Version::Declared(v) => Some(v.clone()),
+            Version::Latest => self.latest_version_hint(ontology_id),
+        };
+
+        if let Some(v) = &hint {
+            let cached = match registry_key.version() {
+                Version::Latest => self.cached_file_for(ontology_id, v, file_type),
+                Version::Declared(_) => Some(self.path_for(ontology_id, v, file_type)),
+            };
+            if let Some(cached) = cached.filter(|p| p.exists()) {
+                return open_registered(&cached);
+            }
         }
+
+        // Declared: only that release. Latest: the exact release the metadata provider
+        // names (so the label is certain), then whatever is currently published.
+        let mut attempts = Vec::new();
+        if let Some(v) = &hint {
+            attempts.push(Version::Declared(v.clone()));
+        }
+        if registry_key.version() == &Version::Latest {
+            attempts.push(Version::Latest);
+        }
+
+        let mut errors = Vec::new();
+        let mut downloaded = None;
+        for attempt in attempts {
+            match self.download_to(ontology_id, &file_name, &attempt, temp_path) {
+                Ok(()) => {
+                    downloaded = Some(attempt);
+                    break;
+                }
+                Err(err) => errors.push(err.to_string()),
+            }
+        }
+        let Some(downloaded) = downloaded else {
+            // Offline or upstream outage: an earlier copy is better than nothing.
+            if registry_key.version() == &Version::Latest
+                && let Some(path) = self.newest_cached(ontology_id, file_type)
+            {
+                return open_registered(&path);
+            }
+            return Err(OntologyRegistryError::ProvidingOntology {
+                reason: errors.join(" | "),
+            });
+        };
+
+        let label = match downloaded {
+            Version::Declared(v) => v,
+            Version::Latest => {
+                let detected = read_header(temp_path).and_then(|header| detect_version(&header));
+                if let (Some(found), Some(v)) = (&detected, &hint)
+                    && found != v
+                {
+                    // Remember where the metadata provider's "latest" went, so the next
+                    // register/get finds it without downloading again.
+                    let _ = fs::write(self.alias_path(ontology_id, v, file_type), found);
+                }
+                detected
+                    .or(hint)
+                    .unwrap_or_else(|| UNVERSIONED_LABEL.to_string())
+            }
+        };
+        let out_path = self.path_for(ontology_id, &label, file_type);
+
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        if out_path.exists() && label != UNVERSIONED_LABEL {
+            return open_registered(&out_path);
+        }
+
+        fs::rename(temp_path, &out_path).map_err(|err| {
+            OntologyRegistryError::UnableToRegister {
+                reason: format!(
+                    "Unable to rename temporary file '{}'. Error: {}",
+                    temp_path.display(),
+                    err
+                ),
+            }
+        })?;
+
+        open_registered(&out_path)
     }
 }
 
@@ -95,18 +318,24 @@ impl<MDP: OntologyMetadataProviding, OP: OntologyProviding> OntologyRegistration
     ///
     /// # Behavior
     ///
-    /// 1.  Resolves the version (fetching metadata if `Latest` is requested).
-    /// 2.  Checks if the file already exists locally. If so, returns the path immediately.
-    /// 3.  Fetches the content from the `OntologyProvider`.
-    /// 4.  **Atomic Write:** Writes content to a `.tmp` file, then renames it to the final destination.
-    ///     This prevents other threads/processes from reading incomplete files.
+    /// 1.  For `Version::Latest`, asks the metadata provider for the current version. If that
+    ///     version is already cached, the cached file is returned without any download.
+    /// 2.  Downloads the file: a declared version from its release location; `Latest` first
+    ///     from the release the metadata provider names, then from the ontology's current
+    ///     (unversioned) location.
+    /// 3.  A `Latest` download from the current location is stored under the version found
+    ///     inside the file, falling back to the metadata provider's version.
+    /// 4.  **Atomic Write:** Streams content to a temporary file, then renames it to the final
+    ///     destination. This prevents other threads/processes from reading incomplete files.
+    ///
+    /// If every download attempt for `Latest` fails (e.g. offline), the most recently
+    /// registered copy of the ontology is returned when there is one.
     ///
     /// # Errors
     ///
     /// Returns `OntologyRegistryError` if:
-    /// * The metadata cannot be resolved.
     /// * The registry directory cannot be created.
-    /// * The ontology provider fails to return data.
+    /// * The ontology provider fails to return data for every attempted location.
     /// * File I/O operations (creation, writing, renaming) fail.
     fn register(&self, registry_key: RegistryKey) -> Result<File, OntologyRegistryError> {
         if !self.registry_path.exists() {
@@ -117,169 +346,43 @@ impl<MDP: OntologyMetadataProviding, OP: OntologyProviding> OntologyRegistration
             })?;
         }
 
-        let mut out_path = self.registry_path.clone();
-
-        let resolved_version = Version::Declared(
-            self.resolve_version(registry_key.ontology_id(), registry_key.version())?,
-        );
-
-        let resolved_registry_key = RegistryKey::new(
-            registry_key.ontology_id(),
-            resolved_version,
-            registry_key.file_type(),
-        );
-
-        let registry_file_name = resolved_registry_key.as_file_name();
-        out_path.push(registry_file_name.clone());
-
-        if out_path.exists() {
-            return File::open(&out_path).map_err(|e| OntologyRegistryError::UnableToRegister {
-                reason: format!(
-                    "Unable to open existing file '{}': {}",
-                    out_path.display(),
-                    e
-                ),
-            });
-        }
-
-        let provider_file_name = format!(
-            "{}{}",
-            resolved_registry_key.ontology_id(),
-            resolved_registry_key.file_type().as_file_ending()
-        );
-
-        let mut ontology_reader = self.ontology_provider.provide_ontology(
-            resolved_registry_key.ontology_id(),
-            &provider_file_name,
-            resolved_registry_key.version(),
-        )?;
-
-        let _guard =
-            self.write_lock
-                .lock()
-                .map_err(|_| OntologyRegistryError::UnableToRegister {
-                    reason: provider_file_name.clone(),
-                })?;
-
-        if out_path.exists() {
-            return File::open(&out_path).map_err(|e| OntologyRegistryError::UnableToRegister {
-                reason: format!(
-                    "Unable to open existing file '{}': {}",
-                    out_path.display(),
-                    e
-                ),
-            });
-        }
-
-        let temp_file_name = format!("{}.tmp", registry_file_name);
         let temp_dir = self.create_temp_dir()?;
-        let temp_file_dir = temp_dir.join(temp_file_name);
-
-        let mut temp_file =
-            File::create(&temp_file_dir).map_err(|_| OntologyRegistryError::UnableToRegister {
-                reason: format!(
-                    "Unable to create temporary file '{}'",
-                    temp_file_dir.display()
-                ),
-            })?;
-
-        let mut buffer: Vec<u8> = vec![];
-        let _ = ontology_reader.read_to_end(&mut buffer).map_err(|err| {
-            OntologyRegistryError::UnableToRegister {
-                reason: err.to_string(),
-            }
-        })?;
-
-        if temp_file.write_all(buffer.as_slice()).is_err() {
-            let _ = fs::remove_file(&temp_file_dir);
-            return Err(OntologyRegistryError::UnableToRegister {
-                reason: format!(
-                    "Unable to write to temporary file '{}'",
-                    temp_file_dir.display()
-                ),
-            });
-        }
-
-        drop(temp_file);
-
-        fs::rename(&temp_file_dir, &out_path).map_err(|err| {
-            let _ = fs::remove_file(&temp_file_dir);
-            OntologyRegistryError::UnableToRegister {
-                reason: format!(
-                    "Unable to rename temporary file '{}'. Error: {}",
-                    temp_file_dir.display(),
-                    err
-                ),
-            }
-        })?;
-
-        fs::remove_dir_all(&temp_dir).map_err(|err| OntologyRegistryError::UnableToRegister {
-            reason: format!(
-                "Unable to delete temp directory '{}': {}",
-                temp_dir.display(),
-                err
-            ),
-        })?;
-
-        File::open(&out_path).map_err(|err| OntologyRegistryError::UnableToRegister {
-            reason: format!(
-                "Unable to open final file '{}': {}",
-                out_path.display(),
-                err
-            ),
-        })
+        let temp_path = temp_dir.join(format!("{}.tmp", registry_key.as_file_name()));
+        let result = self.register_inner(&registry_key, &temp_path);
+        let _ = fs::remove_dir_all(&temp_dir);
+        result
     }
 
     /// Removes an ontology from the local filesystem registry.
     ///
-    /// Logs a warning if the version cannot be resolved or if deletion fails.
+    /// For `Version::Latest` the file removed is the one [`OntologyRegistration::get`] would
+    /// return. Removing an ontology that is not registered is not an error.
     /// This operation is thread-safe regarding the `write_lock`.
     fn unregister(&self, registry_key: RegistryKey) -> Result<(), OntologyRegistryError> {
-        let resolved_version =
-            self.resolve_version(registry_key.ontology_id(), registry_key.version())?;
-
-        let resolved_registry_key = RegistryKey::new(
-            registry_key.ontology_id(),
-            Version::Declared(resolved_version),
-            registry_key.file_type(),
-        );
-
-        let file_path = self
-            .registry_path
-            .clone()
-            .join(resolved_registry_key.as_file_name());
+        let Some(file_path) = self.resolve_existing(&registry_key) else {
+            return Ok(());
+        };
 
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         if file_path.exists() {
-            fs::remove_file(&file_path).map_err(|err| OntologyRegistryError::UnableToRegister {
-                reason: format!("Unable to rename temporary file '{}'", err),
+            fs::remove_file(&file_path).map_err(|err| {
+                OntologyRegistryError::UnableToUnregister {
+                    reason: format!("Unable to remove '{}': {}", file_path.display(), err),
+                }
             })?;
         }
 
         Ok(())
     }
 
-    /// Retrieves the local filesystem path for a specific ontology.
+    /// Retrieves a previously registered ontology.
     ///
-    /// Returns `None` if the ontology is not currently found in the local registry
-    /// or if the version could not be resolved.
+    /// For `Version::Latest`, returns the file for the version the metadata provider reports;
+    /// if that is unknown or not cached, the most recently registered copy of the ontology in
+    /// that file type. Returns `None` if nothing suitable is registered.
     fn get(&self, registry_key: RegistryKey) -> Option<File> {
-        let resolved_version = self
-            .resolve_version(registry_key.ontology_id(), registry_key.version())
-            .ok()?;
-
-        let resolved_registry_key = RegistryKey::new(
-            registry_key.ontology_id(),
-            Version::Declared(resolved_version),
-            registry_key.file_type(),
-        );
-
-        let file_path = self
-            .registry_path
-            .join(resolved_registry_key.as_file_name());
-
-        File::open(file_path).ok()
+        File::open(self.resolve_existing(&registry_key)?).ok()
     }
 
     /// Lists all files currently stored in the registry directory.
@@ -624,5 +727,206 @@ mod tests {
             let res = handle.join().unwrap();
             assert!(res.is_ok());
         }
+    }
+
+    /// Serves `latest` for `Version::Latest` and `declared[v]` for `Version::Declared(v)`.
+    #[derive(Clone, Debug, Default)]
+    struct VersionAwareProvider {
+        latest: Option<String>,
+        declared: HashMap<String, String>,
+    }
+
+    impl OntologyProviding for VersionAwareProvider {
+        fn provide_ontology(
+            &self,
+            _ontology_id: &str,
+            _file_name: &str,
+            version: &Version,
+        ) -> Result<impl Read, OntologyRegistryError> {
+            let content = match version {
+                Version::Latest => self.latest.clone(),
+                Version::Declared(v) => self.declared.get(v).cloned(),
+            };
+            content.map(|c| Cursor::new(c.into_bytes())).ok_or(
+                OntologyRegistryError::ProvidingOntology {
+                    reason: format!("no file for {version}"),
+                },
+            )
+        }
+    }
+
+    fn read_file(mut f: File) -> String {
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        s
+    }
+
+    #[test]
+    fn test_latest_without_metadata_uses_version_from_file() {
+        let temp_dir = tempdir().unwrap();
+        let content = "format-version: 1.2\ndata-version: releases/2025-02-03\n";
+        let provider = VersionAwareProvider {
+            latest: Some(content.to_string()),
+            ..Default::default()
+        };
+        let registry = FileSystemOntologyRegistry::new(
+            temp_dir.path().to_path_buf(),
+            MockMetadataProvider::new(),
+            provider,
+        );
+
+        let key = RegistryKey::new("nomen", Version::Latest, FileType::Obo);
+        assert_eq!(read_file(registry.register(key.clone()).unwrap()), content);
+        assert!(temp_dir.path().join("nomen@2025-02-03.obo").exists());
+        assert_eq!(read_file(registry.get(key).unwrap()), content);
+        assert_eq!(
+            registry.list().unwrap().len(),
+            1,
+            "temp files must be cleaned up"
+        );
+    }
+
+    #[test]
+    fn test_latest_prefers_exact_release_named_by_metadata() {
+        let temp_dir = tempdir().unwrap();
+        let provider = VersionAwareProvider {
+            latest: Some("current".to_string()),
+            declared: HashMap::from([("2024-05-05".to_string(), "release".to_string())]),
+        };
+        let registry = FileSystemOntologyRegistry::new(
+            temp_dir.path().to_path_buf(),
+            MockMetadataProvider::new().with_version("hp", "2024-05-05"),
+            provider,
+        );
+
+        let key = RegistryKey::new("hp", Version::Latest, FileType::Owl);
+        assert_eq!(read_file(registry.register(key).unwrap()), "release");
+        assert!(temp_dir.path().join("hp@2024-05-05.owl").exists());
+    }
+
+    #[test]
+    fn test_latest_falls_back_to_current_file_when_release_missing() {
+        let temp_dir = tempdir().unwrap();
+        let content = r#"<owl:versionIRI rdf:resource="http://purl.obolibrary.org/obo/cob/releases/2025-12-15/cob.owl"/>"#;
+        let provider = VersionAwareProvider {
+            latest: Some(content.to_string()),
+            ..Default::default()
+        };
+        let registry = FileSystemOntologyRegistry::new(
+            temp_dir.path().to_path_buf(),
+            // metadata lags behind what is published
+            MockMetadataProvider::new().with_version("cob", "2025-01-01"),
+            provider,
+        );
+
+        let key = RegistryKey::new("cob", Version::Latest, FileType::Owl);
+        assert_eq!(read_file(registry.register(key.clone()).unwrap()), content);
+        assert!(temp_dir.path().join("cob@2025-12-15.owl").exists());
+        assert!(registry.get(key).is_some());
+    }
+
+    #[test]
+    fn test_metadata_version_is_sanitized() {
+        let temp_dir = tempdir().unwrap();
+        let provider = VersionAwareProvider {
+            declared: HashMap::from([("0.5.8".to_string(), "bmont".to_string())]),
+            ..Default::default()
+        };
+        let registry = FileSystemOntologyRegistry::new(
+            temp_dir.path().to_path_buf(),
+            MockMetadataProvider::new().with_version("bmont", "Version Release: 0.5.8"),
+            provider,
+        );
+
+        let key = RegistryKey::new("bmont", Version::Latest, FileType::Owl);
+        registry.register(key).unwrap();
+        assert!(temp_dir.path().join("bmont@0.5.8.owl").exists());
+    }
+
+    #[test]
+    fn test_latest_without_any_version_is_unversioned() {
+        let temp_dir = tempdir().unwrap();
+        let provider = VersionAwareProvider {
+            latest: Some("<rdf:RDF/>".to_string()),
+            ..Default::default()
+        };
+        let registry = FileSystemOntologyRegistry::new(
+            temp_dir.path().to_path_buf(),
+            MockMetadataProvider::new(),
+            provider,
+        );
+
+        let key = RegistryKey::new("x", Version::Latest, FileType::Owl);
+        registry.register(key.clone()).unwrap();
+        assert!(
+            temp_dir
+                .path()
+                .join(format!("x@{UNVERSIONED_LABEL}.owl"))
+                .exists()
+        );
+        registry.unregister(key).unwrap();
+        assert!(registry.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_latest_uses_cached_copy_when_download_fails() {
+        let temp_dir = tempdir().unwrap();
+        fs::write(temp_dir.path().join("go@2024-01-01.obo"), "cached").unwrap();
+        let registry = FileSystemOntologyRegistry::new(
+            temp_dir.path().to_path_buf(),
+            MockMetadataProvider::new(),
+            VersionAwareProvider::default(),
+        );
+
+        let key = RegistryKey::new("go", Version::Latest, FileType::Obo);
+        assert_eq!(read_file(registry.register(key.clone()).unwrap()), "cached");
+        assert_eq!(read_file(registry.get(key).unwrap()), "cached");
+    }
+
+    #[test]
+    fn test_declared_version_failure_is_an_error() {
+        let temp_dir = tempdir().unwrap();
+        fs::write(temp_dir.path().join("go@2024-01-01.obo"), "cached").unwrap();
+        let registry = FileSystemOntologyRegistry::new(
+            temp_dir.path().to_path_buf(),
+            MockMetadataProvider::new(),
+            VersionAwareProvider::default(),
+        );
+
+        let key = RegistryKey::new("go", Version::from("2025-01-01"), FileType::Obo);
+        assert!(registry.register(key).is_err());
+        assert_eq!(registry.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_relabelled_latest_is_found_again_without_download() {
+        let temp_dir = tempdir().unwrap();
+        let content = r#"<owl:versionIRI rdf:resource="http://purl.obolibrary.org/obo/cob/releases/2025-12-15/cob.owl"/>"#;
+        let registry = FileSystemOntologyRegistry::new(
+            temp_dir.path().to_path_buf(),
+            MockMetadataProvider::new().with_version("cob", "2025-01-01"),
+            VersionAwareProvider {
+                latest: Some(content.to_string()),
+                ..Default::default()
+            },
+        );
+        let key = RegistryKey::new("cob", Version::Latest, FileType::Owl);
+        registry.register(key.clone()).unwrap();
+
+        // Same metadata, but the upstream file is gone: must be served from the cache via the alias.
+        let offline = FileSystemOntologyRegistry::new(
+            temp_dir.path().to_path_buf(),
+            MockMetadataProvider::new().with_version("cob", "2025-01-01"),
+            VersionAwareProvider::default(),
+        );
+        assert_eq!(read_file(offline.register(key.clone()).unwrap()), content);
+        assert_eq!(read_file(offline.get(key.clone()).unwrap()), content);
+        assert_eq!(
+            offline.list().unwrap().len(),
+            1,
+            "alias files are not listed"
+        );
+        offline.unregister(key).unwrap();
+        assert!(offline.list().unwrap().is_empty());
     }
 }

@@ -13,8 +13,9 @@
 //!
 //! * **[`obolib_ontology_provider`]:**
 //!   Downloads ontology files directly from the [OBO Library](https://obolibrary.org).
-//!   It constructs URLs based on the OBO library's standard release structure
-//!   (e.g., `.../obo/mondo/releases/2024-01-01/mondo.owl`).
+//!   Declared versions are fetched from the OBO library's release structure
+//!   (e.g., `.../obo/mondo/releases/2024-01-01/mondo.owl`); the latest version from the
+//!   canonical product PURL (e.g., `.../obo/mondo.owl`).
 //!
 //! * **[`file_system_ontology_registry`]:**
 //!   The main coordinator. It persists downloaded ontologies to a local directory.

@@ -14,9 +14,10 @@ license-file = "LICENSE"
 reqwest = { version = "0.13", features = ["blocking", "json"] }
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
-itertools = "0.14.0"
+itertools = "0.15.0"
 
 [dev-dependencies]
 mockito = "1.7.2"
 tempfile = "3.25.0"
+serde_json = "1"
 

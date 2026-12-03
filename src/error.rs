@@ -4,7 +4,7 @@ use thiserror::Error;
 pub enum OntologyRegistryError {
     #[error("Unable to provide Metadata: {reason}")]
     ProvidingMetadata { reason: String },
-    #[error("Unable to provide Metadata: {reason}")]
+    #[error("Unable to provide ontology: {reason}")]
     ProvidingOntology { reason: String },
     #[error("Unable to create registry: {reason}")]
     NoRegistry { reason: String },
