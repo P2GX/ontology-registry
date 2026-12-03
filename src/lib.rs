@@ -81,6 +81,7 @@ pub mod error;
 pub mod ontology_metadata;
 pub mod registry_key;
 pub mod traits;
+pub mod version_detection;
 
 pub use blocking::bio_registry_metadata_provider::BioRegistryMetadataProvider;
 pub use blocking::file_system_ontology_registry::FileSystemOntologyRegistry;

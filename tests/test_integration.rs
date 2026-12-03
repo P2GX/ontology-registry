@@ -63,3 +63,43 @@ fn test_integration_declared_latest() {
     let list = registry.list().unwrap();
     assert_eq!(list.len(), 0);
 }
+
+#[test]
+fn test_integration_latest_without_metadata_version() {
+    let tmp_dir = TempDir::new().unwrap();
+    let registry = FileSystemOntologyRegistry::new(
+        tmp_dir.path().to_path_buf(),
+        BioRegistryMetadataProvider::default(),
+        OboLibraryProvider::default(),
+    );
+
+    let reg_key = RegistryKey::new("geo", Version::Latest, FileType::Owl);
+    let mut file = registry.register(reg_key.clone()).unwrap();
+    let mut content = String::new();
+    file.read_to_string(&mut content).unwrap();
+    assert!(content.contains("owl:Ontology"));
+
+    let list = registry.list().unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(matches!(list[0].version(), Version::Declared(v) if v != "unversioned"));
+    assert!(registry.get(reg_key.clone()).is_some());
+
+    registry.unregister(reg_key).unwrap();
+    assert!(registry.list().unwrap().is_empty());
+}
+
+/// COB's release PURL pattern points at git tags that do not exist; the current file must
+/// still be found through the canonical product PURL.
+#[test]
+fn test_integration_latest_without_release_purl() {
+    let tmp_dir = TempDir::new().unwrap();
+    let registry = FileSystemOntologyRegistry::new(
+        tmp_dir.path().to_path_buf(),
+        BioRegistryMetadataProvider::default(),
+        OboLibraryProvider::default(),
+    );
+
+    let reg_key = RegistryKey::new("cob", Version::Latest, FileType::Owl);
+    registry.register(reg_key.clone()).unwrap();
+    assert_eq!(registry.list().unwrap().len(), 1);
+}
